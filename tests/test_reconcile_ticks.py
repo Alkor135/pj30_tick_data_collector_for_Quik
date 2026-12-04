@@ -1,6 +1,7 @@
-r"""Проверяет сверку тиков и штатный импорт подготовленной догрузки.
+r"""Проверяет сверку тиков, штатный импорт догрузки и настройку расписания Windows.
 
 Формирует снимки QUIK и недельные SQLite только во временной папке tests.
+Для проверок регистрации использует pwsh.exe из PATH.
 Запуск: .\.venv\Scripts\python.exe -m unittest discover -s tests -p test_reconcile_ticks.py -v
 """
 
@@ -246,9 +247,9 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(len(list(report_path.parent.iterdir())), 1)
 
     def test_schedule_can_be_previewed_with_separate_paths(self):
-        """Печатает путь почасовой задачи и команду одного прохода без регистрации."""
+        """Проверяет команду и расписание до полуночи без регистрации задачи Windows."""
         command = [
-            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            "pwsh.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             str(ROOT / "register_tick_reconciliation.ps1"), "-PythonPath", sys.executable,
             "-DataDir", str(self.data), "-SpoolDir", str(self.spool), "-Enable", "-WhatIf",
         ]
@@ -256,14 +257,17 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(rb"\User\QUIK Tick Reconciliation", result.stdout)
         self.assertIn(b"--scheduled", result.stdout)
+        self.assertIn(b"08:00", result.stdout)
+        self.assertIn(b"00:00", result.stdout)
         self.assertIn(b"PT1H", result.stdout)
+        self.assertIn(b"PT55M", result.stdout)
         self.assertIn(str(self.data).encode(), result.stdout)
         self.assertIn(str(self.spool).encode(), result.stdout)
 
     def test_schedule_preview_explains_how_to_enable_registration(self):
         """При обычном запуске показывает, что для регистрации нужен -Enable."""
         command = [
-            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            "pwsh.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             str(ROOT / "register_tick_reconciliation.ps1"), "-PythonPath", sys.executable,
         ]
         result = subprocess.run(command, capture_output=True, timeout=15, check=False)
@@ -274,7 +278,7 @@ class ReconciliationTests(unittest.TestCase):
         """Показывает ошибку отсутствующего Python и возвращает код 1 с -NoPause."""
         missing = self.root / "missing-python.exe"
         command = [
-            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            "pwsh.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             str(ROOT / "register_tick_reconciliation.ps1"), "-PythonPath", str(missing), "-NoPause",
         ]
         result = subprocess.run(command, capture_output=True, timeout=15, check=False)

@@ -1,19 +1,17 @@
 ﻿<#
 .SYNOPSIS
-Готовит локальную задачу Windows для ежечасной сверки и догрузки тиков.
+Регистрирует отдельные почасовые запуски сверки тиков QUIK в Планировщике Windows.
 .DESCRIPTION
-По умолчанию выводит команду и каталоги. С -Enable регистрирует задачу
-в папке User библиотеки Планировщика для текущего пользователя и запускает
-проверку. Создаёт папку при необходимости. Планировщик запускает отдельный
-процесс сверки каждый час и показывает время следующего запуска.
-Прежняя задача с постоянным процессом обновляется при повторном запуске с -Enable.
-В интерактивной консоли ждёт Enter после вывода, в том числе при ошибке.
+Задача запускает reconcile_ticks.py --scheduled ежедневно с 08:00 до 00:00
+включительно по местному времени Windows. При пропуске задача ждёт следующего часа по расписанию.
+Лимит одного процесса составляет 55 минут. Регистрация выполняется с -Enable
+для текущего пользователя в папке User, первый запуск выполняется по расписанию.
 .PARAMETER Enable
-Регистрирует и запускает задачу. -WhatIf показывает действие без регистрации.
+Регистрирует задачу. Без параметра выводит настройки для просмотра.
 .PARAMETER NoPause
-Завершает работу без ожидания Enter, например при запуске из другого скрипта.
+Завершает работу без ожидания Enter, например при вызове из CMD или тестов.
 .PARAMETER PythonPath
-Путь к интерпретатору. По умолчанию используется pythonw.exe из .venv проекта.
+Путь к интерпретатору. По умолчанию используется .venv\Scripts\pythonw.exe в проекте.
 .PARAMETER DataDir
 Каталог недельных баз, совпадающий с --data-dir сборщика.
 .PARAMETER SpoolDir
@@ -21,13 +19,13 @@
 .PARAMETER Timeout
 Предел ожидания одного снимка в секундах. По умолчанию 180.
 .PARAMETER TaskName
-Имя задачи в папке User библиотеки Планировщика Windows.
+Имя новой задачи в папке User библиотеки Планировщика.
 .EXAMPLE
-.\register_tick_reconciliation.ps1
-.EXAMPLE
-.\register_tick_reconciliation.ps1 -Enable -WhatIf
+.\register_tick_reconciliation.ps1 -NoPause
 .EXAMPLE
 .\register_tick_reconciliation.ps1 -Enable -WhatIf -NoPause
+.EXAMPLE
+.\register_tick_reconciliation.ps1 -Enable
 .EXAMPLE
 .\register_tick_reconciliation.ps1 -Enable -DataDir 'C:\data_quote\tick_data' -SpoolDir '.\spool'
 #>
@@ -49,9 +47,9 @@ $ErrorActionPreference = 'Stop'
 function Format-ProcessPath {
     <#
     .SYNOPSIS
-    Заключает абсолютный путь Path в кавычки для командной строки Windows.
+    Возвращает абсолютный путь в кавычках для командной строки Windows.
     .PARAMETER Path
-    Исходный абсолютный или относительный путь.
+    Абсолютный или относительный путь к файлу или каталогу.
     .OUTPUTS
     System.String
     #>
@@ -72,88 +70,89 @@ try {
     if (-not $PSBoundParameters.ContainsKey('SpoolDir')) {
         $SpoolDir = Join-Path $PSScriptRoot 'spool'
     }
-    $python = (Resolve-Path -LiteralPath $PythonPath).ProviderPath
+    if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) {
+        throw "Интерпретатор Python не найден по пути $PythonPath."
+    }
     $scriptPath = Join-Path $PSScriptRoot 'reconcile_ticks.py'
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        throw "Скрипт сверки не найден по пути $scriptPath."
+    }
+
     $folderName = 'User'
     $taskPath = "\$folderName\"
     $taskLocation = "$taskPath$TaskName"
-    $scriptArgument = Format-ProcessPath $scriptPath
-    $options = '--data-dir {0} --spool-dir {1} --timeout {2}' -f (
-        (Format-ProcessPath $DataDir), (Format-ProcessPath $SpoolDir), $Timeout
+    $start = [datetime]::Today.AddHours(8)
+    $python = (Resolve-Path -LiteralPath $PythonPath).ProviderPath
+    $arguments = '{0} --scheduled --data-dir {1} --spool-dir {2} --timeout {3}' -f (
+        (Format-ProcessPath $scriptPath), (Format-ProcessPath $DataDir), (Format-ProcessPath $SpoolDir), $Timeout
     )
-    $taskArguments = "$scriptArgument --scheduled $options"
-    $legacyArguments = "$scriptArgument --watch $options"
-    $interval = New-TimeSpan -Hours 1
-    $intervalXml = [System.Xml.XmlConvert]::ToString($interval)
+
+    # Планировщик включает последний повтор на границе окна. Длительность окна
+    # в 16 часов даёт запуск в 00:00. StopAtDurationEnd=false позволяет ему завершиться после полуночи.
+    $definition = [xml] @'
+<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task" version="1.2">
+    <RegistrationInfo>
+        <Description>Почасовая сверка и догрузка тиков RTS и MIX из QUIK.</Description>
+    </RegistrationInfo>
+    <Triggers>
+        <CalendarTrigger>
+            <Repetition>
+                <Interval>PT1H</Interval>
+                <Duration>PT16H</Duration>
+                <StopAtDurationEnd>false</StopAtDurationEnd>
+            </Repetition>
+            <StartBoundary />
+            <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>
+        </CalendarTrigger>
+    </Triggers>
+    <Principals>
+        <Principal>
+            <UserId />
+            <LogonType>InteractiveToken</LogonType>
+        </Principal>
+    </Principals>
+    <Settings>
+        <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+        <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+        <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+        <StartWhenAvailable>false</StartWhenAvailable>
+        <ExecutionTimeLimit>PT55M</ExecutionTimeLimit>
+    </Settings>
+    <Actions>
+        <Exec>
+            <Command />
+            <Arguments />
+            <WorkingDirectory />
+        </Exec>
+    </Actions>
+</Task>
+'@
+    $trigger = $definition.Task.Triggers.CalendarTrigger
+    $trigger.StartBoundary = $start.ToString("yyyy-MM-dd'T'HH:mm:ss", [Globalization.CultureInfo]::InvariantCulture)
+    $definition.Task.Principals.Principal.UserId = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $definition.Task.Actions.Exec.Command = $python
+    $definition.Task.Actions.Exec.Arguments = $arguments
+    $definition.Task.Actions.Exec.WorkingDirectory = $PSScriptRoot
+
+    $end = $start.Add([Xml.XmlConvert]::ToTimeSpan($trigger.Repetition.Duration))
     Write-Output "Задача $taskLocation"
-    Write-Output "$python $taskArguments"
-    Write-Output "Интервал между запусками $intervalXml (1 час)."
+    Write-Output "Команда: $python $arguments"
+    Write-Output ('Ежедневно с {0:HH:mm} до {1:HH:mm} включительно, интервал {2}.' -f $start, $end, $trigger.Repetition.Interval)
+    Write-Output "Лимит запуска $($definition.Task.Settings.ExecutionTimeLimit) (55 минут). При пропуске задача ждёт следующего часа по расписанию."
 
     if (-not $Enable) {
         Write-Output 'Режим просмотра. Для регистрации запустите скрипт с параметром -Enable.'
     }
-    elseif ($PSCmdlet.ShouldProcess($taskLocation, 'Зарегистрировать и запустить сверку')) {
-        $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -ErrorAction SilentlyContinue
-        $upgradeLegacy = $false
-        $replaceTrigger = $false
-        if ($existing) {
-            $action = $existing.Actions
-            if ($action.Count -ne 1 -or $action.Execute -ne $python -or
-                $action.Arguments -notin @($taskArguments, $legacyArguments)) {
-                throw 'Задача с этим именем имеет другие параметры. Укажите свободное имя в -TaskName.'
-            }
-            $upgradeLegacy = $action.Arguments -eq $legacyArguments
-            $triggers = @($existing.Triggers)
-            $replaceTrigger = $triggers.Count -ne 1 -or
-                $triggers[0].CimClass.CimClassName -ne 'MSFT_TaskTimeTrigger' -or
-                $triggers[0].Repetition.Interval -ne $intervalXml -or
-                -not $triggers[0].Enabled -or $triggers[0].EndBoundary -or $triggers[0].Repetition.Duration
+    elseif ($PSCmdlet.ShouldProcess($taskLocation, 'Зарегистрировать задачу сверки')) {
+        $scheduler = New-Object -ComObject 'Schedule.Service'
+        $scheduler.Connect()
+        $rootFolder = $scheduler.GetFolder('\')
+        if (-not ($rootFolder.GetFolders(0) | Where-Object Name -eq $folderName)) {
+            $null = $rootFolder.CreateFolder($folderName, $null)
         }
-        if (-not $existing -or $upgradeLegacy -or $replaceTrigger) {
-            $action = New-ScheduledTaskAction -Execute $python -Argument $taskArguments -WorkingDirectory $PSScriptRoot
-            $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date) + $interval) -RepetitionInterval $interval `
-                -RepetitionDuration (New-TimeSpan -Days 1)
-            # Пустая длительность в определении задачи означает повторение без ограничения по сроку.
-            $trigger.Repetition.Duration = $null
-        }
-        if ($existing -and ($upgradeLegacy -or $replaceTrigger)) {
-            $null = Set-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -Action $action -Trigger $trigger
-            $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $taskPath
-            if ($upgradeLegacy -and $existing.State -in @('Running', 'Queued')) {
-                Stop-ScheduledTask -TaskName $TaskName -TaskPath $taskPath
-                $deadline = (Get-Date).AddSeconds(20)
-                do {
-                    Start-Sleep -Milliseconds 250
-                    $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $taskPath
-                } while ($existing.State -in @('Running', 'Queued') -and (Get-Date) -lt $deadline)
-                if ($existing.State -in @('Running', 'Queued')) {
-                    throw 'Определение обновлено. Предыдущий процесс сверки ещё завершает работу.'
-                }
-            }
-        }
-        elseif (-not $existing) {
-            $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive
-            $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
-                -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
-                -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-            $scheduler = New-Object -ComObject 'Schedule.Service'
-            $scheduler.Connect()
-            $rootFolder = $scheduler.GetFolder('\')
-            $folders = $rootFolder.GetFolders(0)
-            if (-not ($folders | Where-Object Name -eq $folderName)) {
-                $null = $rootFolder.CreateFolder($folderName, $null)
-            }
-            $existing = Register-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -Action $action -Trigger $trigger `
-                -Principal $principal -Settings $settings -Description 'Ежечасная сверка и догрузка тиков RTS и MIX из QUIK.'
-        }
-        if ($existing.State -eq 'Disabled') {
-            Enable-ScheduledTask -TaskName $TaskName -TaskPath $taskPath | Out-Null
-        }
-        if ($existing.State -ne 'Running') {
-            Start-ScheduledTask -TaskName $TaskName -TaskPath $taskPath
-        }
-        Write-Output "Настройка задачи $taskLocation завершена."
+
+        $null = Register-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -Xml $definition.OuterXml
+        Write-Output "Задача $taskLocation зарегистрирована. Первый запуск состоится по расписанию."
     }
 }
 catch {
