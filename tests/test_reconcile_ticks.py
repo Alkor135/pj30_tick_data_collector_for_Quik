@@ -246,7 +246,7 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(len(list(report_path.parent.iterdir())), 1)
 
     def test_schedule_can_be_previewed_with_separate_paths(self):
-        """Печатает путь задачи в папке User и параметры отдельных каталогов без регистрации."""
+        """Печатает путь почасовой задачи и команду одного прохода без регистрации."""
         command = [
             "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
             str(ROOT / "register_tick_reconciliation.ps1"), "-PythonPath", sys.executable,
@@ -255,6 +255,8 @@ class ReconciliationTests(unittest.TestCase):
         result = subprocess.run(command, capture_output=True, timeout=15, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(rb"\User\QUIK Tick Reconciliation", result.stdout)
+        self.assertIn(b"--scheduled", result.stdout)
+        self.assertIn(b"PT1H", result.stdout)
         self.assertIn(str(self.data).encode(), result.stdout)
         self.assertIn(str(self.spool).encode(), result.stdout)
 
@@ -287,6 +289,24 @@ class ReconciliationTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertGreaterEqual(result.stdout.count(rb"\User\QUIK Tick Reconciliation"), 2)
+
+    def test_scheduled_first_run_waits_then_following_runs_finish_after_one_attempt(self):
+        """Ждёт первый снимок, а при последующем отключении завершает один часовой запуск."""
+        self.exchange.mkdir()
+        report_path = self.root / "logs" / "reconcile_ticks.log"
+        self.snapshot.write_text(f"{TOKEN}\tready\n" + trade(42, "10:01:00.000000"), encoding="ascii")
+        args = Namespace(exchange_dir=self.exchange, timeout=1, data_dir=self.data, spool_dir=self.spool)
+        offline = reconcile_ticks.SnapshotUnavailable("QUIK не подключён")
+        with (patch.object(reconcile_ticks, "REPORT_PATH", report_path),
+              patch.object(reconcile_ticks, "request_snapshot", side_effect=[offline, (self.snapshot, TOKEN), offline])
+              as request,
+              patch.object(reconcile_ticks, "sleep") as pause):
+            self.assertEqual(reconcile_ticks.run_scheduled(args), 0)
+            self.assertIn("Передано в очередь 1", report_path.read_text(encoding="utf-8"))
+            self.assertEqual(reconcile_ticks.run_scheduled(args), 0)
+            self.assertIn("Сверка отложена", report_path.read_text(encoding="utf-8"))
+        self.assertEqual(request.call_count, 3)
+        pause.assert_called_once_with(5)
 
 
 if __name__ == "__main__":

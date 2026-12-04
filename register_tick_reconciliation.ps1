@@ -4,8 +4,9 @@
 .DESCRIPTION
 По умолчанию выводит команду и каталоги. С -Enable регистрирует задачу
 в папке User библиотеки Планировщика для текущего пользователя и запускает
-проверку. Создаёт папку при необходимости. При следующих входах в Windows
-Планировщик запускает тот же процесс сверки автоматически.
+проверку. Создаёт папку при необходимости. Планировщик запускает отдельный
+процесс сверки каждый час и показывает время следующего запуска.
+Прежняя задача с постоянным процессом обновляется при повторном запуске с -Enable.
 В интерактивной консоли ждёт Enter после вывода, в том числе при ошибке.
 .PARAMETER Enable
 Регистрирует и запускает задачу. -WhatIf показывает действие без регистрации.
@@ -76,11 +77,17 @@ try {
     $folderName = 'User'
     $taskPath = "\$folderName\"
     $taskLocation = "$taskPath$TaskName"
-    $taskArguments = '{0} --watch --data-dir {1} --spool-dir {2} --timeout {3}' -f (
-        (Format-ProcessPath $scriptPath), (Format-ProcessPath $DataDir), (Format-ProcessPath $SpoolDir), $Timeout
+    $scriptArgument = Format-ProcessPath $scriptPath
+    $options = '--data-dir {0} --spool-dir {1} --timeout {2}' -f (
+        (Format-ProcessPath $DataDir), (Format-ProcessPath $SpoolDir), $Timeout
     )
+    $taskArguments = "$scriptArgument --scheduled $options"
+    $legacyArguments = "$scriptArgument --watch $options"
+    $interval = New-TimeSpan -Hours 1
+    $intervalXml = [System.Xml.XmlConvert]::ToString($interval)
     Write-Output "Задача $taskLocation"
     Write-Output "$python $taskArguments"
+    Write-Output "Интервал между запусками $intervalXml (1 час)."
 
     if (-not $Enable) {
         Write-Output 'Режим просмотра. Для регистрации запустите скрипт с параметром -Enable.'
@@ -88,15 +95,44 @@ try {
     elseif ($PSCmdlet.ShouldProcess($taskLocation, 'Зарегистрировать и запустить сверку')) {
         $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
         $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -ErrorAction SilentlyContinue
+        $upgradeLegacy = $false
+        $replaceTrigger = $false
         if ($existing) {
             $action = $existing.Actions
-            if ($action.Count -ne 1 -or $action.Execute -ne $python -or $action.Arguments -ne $taskArguments) {
+            if ($action.Count -ne 1 -or $action.Execute -ne $python -or
+                $action.Arguments -notin @($taskArguments, $legacyArguments)) {
                 throw 'Задача с этим именем имеет другие параметры. Укажите свободное имя в -TaskName.'
             }
+            $upgradeLegacy = $action.Arguments -eq $legacyArguments
+            $triggers = @($existing.Triggers)
+            $replaceTrigger = $triggers.Count -ne 1 -or
+                $triggers[0].CimClass.CimClassName -ne 'MSFT_TaskTimeTrigger' -or
+                $triggers[0].Repetition.Interval -ne $intervalXml -or
+                -not $triggers[0].Enabled -or $triggers[0].EndBoundary -or $triggers[0].Repetition.Duration
         }
-        else {
+        if (-not $existing -or $upgradeLegacy -or $replaceTrigger) {
             $action = New-ScheduledTaskAction -Execute $python -Argument $taskArguments -WorkingDirectory $PSScriptRoot
-            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+            $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date) + $interval) -RepetitionInterval $interval `
+                -RepetitionDuration (New-TimeSpan -Days 1)
+            # Пустая длительность в определении задачи означает повторение без ограничения по сроку.
+            $trigger.Repetition.Duration = $null
+        }
+        if ($existing -and ($upgradeLegacy -or $replaceTrigger)) {
+            $null = Set-ScheduledTask -TaskName $TaskName -TaskPath $taskPath -Action $action -Trigger $trigger
+            $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $taskPath
+            if ($upgradeLegacy -and $existing.State -in @('Running', 'Queued')) {
+                Stop-ScheduledTask -TaskName $TaskName -TaskPath $taskPath
+                $deadline = (Get-Date).AddSeconds(20)
+                do {
+                    Start-Sleep -Milliseconds 250
+                    $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $taskPath
+                } while ($existing.State -in @('Running', 'Queued') -and (Get-Date) -lt $deadline)
+                if ($existing.State -in @('Running', 'Queued')) {
+                    throw 'Определение обновлено. Предыдущий процесс сверки ещё завершает работу.'
+                }
+            }
+        }
+        elseif (-not $existing) {
             $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive
             $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
                 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `

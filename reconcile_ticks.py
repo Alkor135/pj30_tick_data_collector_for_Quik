@@ -1,10 +1,12 @@
 r"""Сверяет сделки текущей сессии из QUIK с недельными SQLite и ставит пропуски в очередь.
 
 Снимок готовит reconcile_ticks.lua. Сверка открывает базы для чтения, сообщает
-о расхождениях и передаёт отсутствующие сделки в штатный spool. В режиме --watch
-она ждёт первый снимок, затем запрашивает новые раз в час и обновляет один отчёт.
+о расхождениях и передаёт отсутствующие сделки в штатный spool. Режим --scheduled
+ждёт первый снимок, затем завершается после каждой отдельной попытки Планировщика.
+Режим --watch выполняет почасовые проверки внутри одного процесса.
 
-По расписанию: .\.venv\Scripts\python.exe .\reconcile_ticks.py --watch
+Для задачи Windows: .\.venv\Scripts\python.exe .\reconcile_ticks.py --scheduled
+В постоянном процессе: .\.venv\Scripts\python.exe .\reconcile_ticks.py --watch
 Разовый запрос к QUIK: .\.venv\Scripts\python.exe .\reconcile_ticks.py --once
 Отдельный прогон: .\.venv\Scripts\python.exe .\reconcile_ticks.py --snapshot C:\ticks\snapshot.tsv --spool-dir C:\ticks\spool --data-dir C:\ticks\data
 """
@@ -262,20 +264,44 @@ def write_report(message):
         temporary.unlink(missing_ok=True)
 
 
+def attempt_reconciliation(args):
+    """Запрашивает и сверяет один снимок. Возвращает код и отчёт, код None означает ожидание данных."""
+    try:
+        snapshot, token = request_snapshot(args.exchange_dir, args.timeout)
+        return 0, reconcile(snapshot, args.data_dir, args.spool_dir, token)
+    except SnapshotUnavailable as error:
+        return None, f"Сверка отложена · {error}"
+    except (OSError, sqlite3.Error, ValueError) as error:
+        return 1, f"Ошибка сверки · {error}"
+
+
+def run_scheduled(args):
+    """Ждёт первый доступный снимок, затем выполняет одну попытку на запуск и возвращает код."""
+    ready = args.exchange_dir / ".schedule-ready"
+    first = not ready.exists()
+    previous_message = None
+    while True:
+        result, message = attempt_reconciliation(args)
+        if not first or message != previous_message:
+            write_report(message)
+            previous_message = message
+        if result == 0:
+            if first:
+                ready.touch()
+            return 0
+        if result is not None or not first:
+            return result or 0
+        sleep(5)
+
+
 def watch(args):
     """Ждёт старта QUIK по args, затем выполняет сверку каждый час с отчётом по последней попытке."""
     first = True
     previous_message = None
     while True:
         started = monotonic()
-        try:
-            snapshot, token = request_snapshot(args.exchange_dir, args.timeout)
-            message = reconcile(snapshot, args.data_dir, args.spool_dir, token)
-        except SnapshotUnavailable as error:
-            message = f"Сверка отложена · {error}"
-        except (OSError, sqlite3.Error, ValueError) as error:
-            message = f"Ошибка сверки · {error}"
-        else:
+        result, message = attempt_reconciliation(args)
+        if result == 0:
             first = False
         if not first or message != previous_message:
             write_report(message)
@@ -287,7 +313,8 @@ def main():
     """Читает параметры командной строки, запускает выбранный режим и возвращает код завершения."""
     parser = argparse.ArgumentParser(description="Сверка и догрузка тиков RTS и MIX из QUIK.")
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--watch", action="store_true", help="выполнять сверку каждый час")
+    mode.add_argument("--scheduled", action="store_true", help="режим ежечасной задачи Windows")
+    mode.add_argument("--watch", action="store_true", help="выполнять сверку каждый час в одном процессе")
     mode.add_argument("--once", action="store_true", help="один раз запросить снимок у QUIK")
     mode.add_argument("--snapshot", type=Path, help="использовать ранее сохранённый снимок")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR, help="каталог недельных баз")
@@ -297,12 +324,14 @@ def main():
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout должен быть положительным")
-    if args.watch and args.timeout >= INTERVAL:
-        parser.error("--timeout при --watch должен быть меньше часа")
+    if (args.watch or args.scheduled) and args.timeout >= INTERVAL:
+        parser.error("--timeout для почасовой сверки должен быть меньше часа")
 
     try:
         args.exchange_dir.mkdir(parents=True, exist_ok=True)
         with lock_path(args.exchange_dir / ".reconcile.lock"):
+            if args.scheduled:
+                return run_scheduled(args)
             if args.watch:
                 watch(args)
             elif args.snapshot:
