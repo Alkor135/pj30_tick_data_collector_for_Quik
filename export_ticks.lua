@@ -3,6 +3,7 @@
 -- Выбирает ближайшую серию по mat_date и переключается в 19:00 МСК в день экспирации.
 -- Пример запуска: запустите .\.venv\Scripts\python.exe .\collect_ticks.py,
 -- затем добавьте export_ticks.lua в окне Lua-скриптов QUIK и нажмите «Запустить».
+-- По запросу reconcile_ticks.lua возвращает общие правила отбора и формата сделок.
 
 local CLASS_CODE = "SPBFUT"
 local CONTRACT_PATTERN = "^[A-Z][A-Z][FGHJKMNQUVXZ]%d$"
@@ -22,21 +23,25 @@ local function contract_root(code)
     end
 end
 
+-- Запоминает дату экспирации серии code в семействе root и возвращает признак наличия даты.
+local function remember_contract(known, root, code)
+    local info = getSecurityInfo(CLASS_CODE, code)
+    local expiry = info and tostring(info.mat_date):gsub("%.0+$", ""):match("^%d%d%d%d%d%d%d%d$")
+    if expiry then
+        local day = expiry:sub(1, 4) .. "-" .. expiry:sub(5, 6) .. "-" .. expiry:sub(7, 8)
+        known[root][code] = day .. EXPIRY_TIME
+    end
+    return known[root][code] ~= nil
+end
+
 -- Возвращает отсортированные серии и признак готовности справочника QUIK.
 -- known хранит известные даты, в том числе для серий, исчезнувших из текущего списка.
 local function refresh_contracts(known)
     local ready = {RI = true, MX = true}
     for code in (getClassSecurities(CLASS_CODE) or ""):gmatch("[^,]+") do
         local root = contract_root(code)
-        if root then
-            local info = getSecurityInfo(CLASS_CODE, code)
-            local expiry = info and tostring(info.mat_date):gsub("%.0+$", ""):match("^%d%d%d%d%d%d%d%d$")
-            if expiry then
-                local day = expiry:sub(1, 4) .. "-" .. expiry:sub(5, 6) .. "-" .. expiry:sub(7, 8)
-                known[root][code] = day .. EXPIRY_TIME
-            elseif not known[root][code] then
-                ready[root] = false
-            end
+        if root and not remember_contract(known, root, code) then
+            ready[root] = false
         end
     end
 
@@ -97,6 +102,20 @@ local function trade_key(trade)
         return table.concat({trade.class_code, trade.sec_code, integer_text(trade.trade_num),
             trade.datetime and trade_timestamp(trade.datetime) or ""}, "\t")
     end
+end
+
+if (...) == "reconcile_ticks_rules" then
+    return {
+        class_code = CLASS_CODE,
+        scan_size = SCAN_SIZE,
+        contract_root = contract_root,
+        remember_contract = remember_contract,
+        refresh_contracts = refresh_contracts,
+        front_contract = front_contract,
+        trade_timestamp = trade_timestamp,
+        encode_trade = encode_trade,
+        trade_key = trade_key,
+    }
 end
 
 -- Записывает строки rows через промежуточный файл в spool с префиксом run_id.

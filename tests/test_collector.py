@@ -1,4 +1,4 @@
-r"""Проверяет перенос пакетов в SQLite и выбор ближайших контрактов QLua.
+r"""Проверяет перенос пакетов в SQLite, текущий экспорт и снимки сверки QLua.
 
 Запуск из корня проекта: .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 Для проверки QLua задайте переменную QUIK_LUA_DLL с путём к lua54.dll терминала.
@@ -151,6 +151,27 @@ class CollectorTests(unittest.TestCase):
 class LuaTests(unittest.TestCase):
     """Запускает Lua терминала с подменой вызовов API QUIK."""
 
+    def run_lua(self, script):
+        """Выполняет текст script через DLL терминала и проверяет результат Lua."""
+        lua = ctypes.CDLL(os.environ["QUIK_LUA_DLL"])
+        lua.luaL_newstate.restype = ctypes.c_void_p
+        lua.luaL_openlibs.argtypes = [ctypes.c_void_p]
+        lua.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lua.lua_pcallk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_ssize_t, ctypes.c_void_p]
+        lua.lua_tolstring.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        lua.lua_tolstring.restype = ctypes.c_char_p
+        lua.lua_close.argtypes = [ctypes.c_void_p]
+        state = lua.luaL_newstate()
+        try:
+            lua.luaL_openlibs(state)
+            status = lua.luaL_loadstring(state, script.encode("utf-8"))
+            if status == 0:
+                status = lua.lua_pcallk(state, 0, 0, 0, 0, None)
+            self.assertEqual(status, 0, lua.lua_tolstring(state, -1, None) if status else None)
+        finally:
+            lua.lua_close(state)
+
     def test_exports_only_front_contracts_and_rolls_at_expiry(self):
         """Проверяет независимость каталогов, смену серий и финальный пакет при остановке."""
         with tempfile.TemporaryDirectory(dir=TEST_DIR) as folder:
@@ -203,24 +224,7 @@ end
 dofile({json.dumps((ROOT / 'export_ticks.lua').as_posix())})
 main()
 """
-            lua = ctypes.CDLL(os.environ["QUIK_LUA_DLL"])
-            lua.luaL_newstate.restype = ctypes.c_void_p
-            lua.luaL_openlibs.argtypes = [ctypes.c_void_p]
-            lua.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
-            lua.lua_pcallk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                       ctypes.c_ssize_t, ctypes.c_void_p]
-            lua.lua_tolstring.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-            lua.lua_tolstring.restype = ctypes.c_char_p
-            lua.lua_close.argtypes = [ctypes.c_void_p]
-            state = lua.luaL_newstate()
-            try:
-                lua.luaL_openlibs(state)
-                status = lua.luaL_loadstring(state, script.encode("utf-8"))
-                if status == 0:
-                    status = lua.lua_pcallk(state, 0, 0, 0, 0, None)
-                self.assertEqual(status, 0, lua.lua_tolstring(state, -1, None) if status else None)
-            finally:
-                lua.lua_close(state)
+            self.run_lua(script)
 
             rows = [line.split("\t") for batch in sorted(spool.glob("*.tsv"))
                     for line in batch.read_text(encoding="ascii").splitlines()]
@@ -240,4 +244,79 @@ main()
                                ("MXH7", 1_797_523_200_123_456, 12)])
             finally:
                 database.close()
+
+    def test_builds_history_with_live_filter_and_refuses_unstable_table(self):
+        """Проверяет снимок после экспирации, импорт, сброс таблицы и потерю связи."""
+        token = "1234567890abcdef1234567890abcdef"
+        scenarios = ((1, False, False, "ready"), (1, True, False, "changed"),
+                     (0, False, False, "offline"), (1, False, True, "ready_mx"))
+        for connected, resets, unknown_expiry, status in scenarios:
+            with self.subTest(status=status), tempfile.TemporaryDirectory(dir=TEST_DIR) as folder:
+                path = Path(folder)
+                exchange = path / "spool" / "reconcile"
+                exchange.mkdir(parents=True)
+                (path / "export_ticks.lua").write_bytes((ROOT / "export_ticks.lua").read_bytes())
+                (exchange / "request.txt").write_text(token + "\n", encoding="ascii")
+                script = f"""
+-- Возвращает каталог файлов тестового экземпляра QUIK.
+function getScriptPath() return {json.dumps(path.as_posix())} end
+-- Возвращает подставленное состояние связи.
+function isConnected() return {connected} end
+-- Возвращает список доступных серий класса class после экспирации RIZ6.
+function getClassSecurities(class) return 'RIH7,MXZ6,MXH7' end
+-- Возвращает дату экспирации для кода code класса class, включая исчезнувшую серию.
+function getSecurityInfo(class, code)
+    if {"true" if unknown_expiry else "false"} and code == 'RIZ6' then return nil end
+    return {{mat_date=code:sub(3) == 'Z6' and 20261217 or 20270318}}
+end
+-- Формирует тестовую сделку с заданными кодом, номером и часом.
+local function tick(code, id, hour)
+    return {{class_code='SPBFUT', sec_code=code, trade_num=id, price=108125, qty=2, flags=1025,
+             datetime={{year=2026, month=12, day=17, hour=hour, min=0, sec=0, ms=123, mcs=123456}}}}
+end
+local ticks = {{tick('RIZ6', 41, 10), tick('RIH7', 42, 10), tick('RIZ6', 43, 19), tick('RIH7', 44, 19),
+                tick('MXZ6', 45, 10)}}
+local counts = 0
+-- Возвращает число строк таблицы name или имитирует сброс перед проверкой снимка.
+function getNumberOf(name)
+    counts = counts + 1
+    return {"true" if resets else "false"} and counts > 1 and 0 or #ticks
+end
+-- Возвращает сделку из таблицы name по нулевому индексу index.
+function getItem(name, index) return ticks[index + 1] end
+-- Останавливает тест после обработки запроса вместо ожидания ms миллисекунд.
+function sleep(ms) if ms >= 100 then OnStop() end end
+dofile({json.dumps((ROOT / "reconcile_ticks.lua").as_posix())})
+main()
+"""
+                self.run_lua(script)
+                rows = (exchange / "snapshot.tsv").read_text(encoding="ascii").splitlines()
+                self.assertEqual(rows[0], f"{token}\t{status}")
+                if status == "ready":
+                    self.assertEqual(rows[1:], [
+                        "SPBFUT\tRIZ6\t2026-12-17T10:00:00.123456\t41\t108125\t2\t1025",
+                        "SPBFUT\tRIH7\t2026-12-17T19:00:00.123456\t44\t108125\t2\t1025",
+                        "SPBFUT\tMXZ6\t2026-12-17T10:00:00.123456\t45\t108125\t2\t1025",
+                    ])
+                elif status == "ready_mx":
+                    self.assertEqual(rows[1:], ["SPBFUT\tMXZ6\t2026-12-17T10:00:00.123456\t45\t108125\t2\t1025"])
+                else:
+                    self.assertEqual(len(rows), 1)
+                if status in ("ready", "ready_mx"):
+                    data = path / "data"
+                    spool = path / "spool"
+                    comparison = subprocess.run(
+                        [sys.executable, str(ROOT / "reconcile_ticks.py"), "--snapshot", str(exchange / "snapshot.tsv"),
+                         "--exchange-dir", str(exchange), "--data-dir", str(data), "--spool-dir", str(spool)],
+                        capture_output=True, encoding="utf-8", timeout=15, check=False,
+                    )
+                    self.assertEqual(comparison.returncode, 0, comparison.stderr)
+                    result = run_import(spool, data)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    with closing(sqlite3.connect(data / "ticks_2026-12-14.sqlite")) as db:
+                        expected = [(41,), (44,), (45,)] if status == "ready" else [(45,)]
+                        self.assertEqual(db.execute("SELECT trade_num FROM trades ORDER BY trade_num").fetchall(),
+                                         expected)
+                    if status == "ready_mx":
+                        self.assertIn("RTS пропущено", comparison.stdout)
 
